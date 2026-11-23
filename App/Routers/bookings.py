@@ -729,7 +729,7 @@ async def submit_booking_checklist(
                 client.table("bookings")
                 .update({
                     "checklist_submitted": "TRUE",
-                    "work_status": "COMPLETED",
+                    # "work_status": "COMPLETED",
                     "updated_at": now_str,
                 })
                 .eq("id", booking_id)
