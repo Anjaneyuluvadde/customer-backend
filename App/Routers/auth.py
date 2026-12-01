@@ -222,6 +222,7 @@ async def verify_customer_otp(payload: VerifyOtpRequest):
             except Exception:
                 pass
 
+        
         if not user_id:
             try:
                 new_user = client.auth.admin.create_user({
@@ -230,20 +231,23 @@ async def verify_customer_otp(payload: VerifyOtpRequest):
                     "phone_confirm": True,
                     "email_confirm": True,
                 })
+
                 if new_user and new_user.user:
                     user_id = str(new_user.user.id)
-                    client.table("profile").upsert({
-                        "id": user_id,
-                        "phone": clean_phone,
-                        "email": None,
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                    }).execute()
+
+                    logger.info(
+                        "[AUTH] New customer Auth user created: %s. "
+                        "Awaiting profile completion.",
+                        user_id,
+                    )
+
             except Exception as create_err:
                 err_str = str(create_err)
                 if "already" in err_str or "422" in err_str:
                     target_email = dummy_email
                 else:
-                    raise create_err
+                    raise
+
 
         # 3. Generate MagicLink and verify OTP to mint real Supabase Session
         link_res = client.auth.admin.generate_link({
