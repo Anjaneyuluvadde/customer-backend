@@ -1,4 +1,5 @@
 
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -60,6 +61,7 @@ class CreateBookingRequest(BaseModel):
     longitude: float | None = None
     promotional_banner_id: str | None = None
     terms_accepted: bool | None = True
+    platform: str | None = None
 
 
 class CancelBookingRequest(BaseModel):
@@ -198,6 +200,9 @@ async def create_booking(
                 booking_dict["promotional_banner_id"] = (
                     payload.promotional_banner_id
                 )
+
+            if payload.platform:
+                booking_dict["platform"] = payload.platform
 
             # Insert booking
             resp = (
@@ -639,6 +644,138 @@ async def cancel_booking(
 # GET BOOKING CHECKLIST
 # ============================================================
 
+
+def _parse_json_list(raw_value: Any) -> list[Any]:
+    if isinstance(raw_value, str):
+        try:
+            raw_value = json.loads(raw_value)
+        except Exception:
+            return []
+    return raw_value if isinstance(raw_value, list) else []
+
+
+def _resolve_service_category_and_type(
+    client: Any,
+    svc: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    main_category_id = svc.get("main_category_id")
+    service_type = svc.get("service_type")
+
+    if main_category_id and service_type:
+        return str(main_category_id), str(service_type)
+
+    svc_id = svc.get("id") or svc.get("service_id")
+    svc_title = svc.get("title") or svc.get("service_name")
+    db_row = None
+
+    if svc_id:
+        try:
+            resp = (
+                client.table("services")
+                .select("main_category_id, service_type")
+                .eq("id", svc_id)
+                .maybe_single()
+                .execute()
+            )
+            db_row = resp.data if resp else None
+        except Exception:
+            db_row = None
+
+    if not db_row and svc_title:
+        try:
+            resp = (
+                client.table("services")
+                .select("main_category_id, service_type")
+                .eq("title", svc_title)
+                .limit(1)
+                .execute()
+            )
+            if resp and resp.data:
+                db_row = resp.data[0]
+        except Exception:
+            db_row = None
+
+    if db_row:
+        main_category_id = main_category_id or db_row.get("main_category_id")
+        service_type = service_type or db_row.get("service_type")
+
+    return (
+        str(main_category_id) if main_category_id else None,
+        str(service_type) if service_type else None,
+    )
+
+
+def _find_checklist_template(
+    client: Any,
+    main_category_id: str | None,
+    service_type: str | None,
+) -> dict[str, Any] | None:
+    if not service_type:
+        return None
+
+    target_type = service_type.strip()
+    if not target_type:
+        return None
+
+    query = client.table("service_checklist_templates").select("*")
+    if main_category_id:
+        query = query.eq("main_category_id", main_category_id)
+    else:
+        query = query.is_("main_category_id", "null")
+
+    resp = query.execute()
+    rows = resp.data or []
+
+    for row in rows:
+        if str(row.get("service_type") or "").strip() == target_type:
+            return row
+
+    target_lower = target_type.casefold()
+    for row in rows:
+        if str(row.get("service_type") or "").strip().casefold() == target_lower:
+            return row
+
+    return None
+
+
+def _normalize_template_items(raw_items: Any) -> list[dict[str, Any]]:
+    items = _parse_json_list(raw_items)
+    indexed_items: list[tuple[int, int, str]] = []
+
+    for pos, item in enumerate(items):
+        if isinstance(item, dict):
+            title = str(
+                item.get("task_title") or item.get("title") or ""
+            ).strip()
+            raw_idx = item.get("task_index")
+            try:
+                task_index = int(raw_idx) if raw_idx is not None else pos
+            except (TypeError, ValueError):
+                task_index = pos
+        elif isinstance(item, str):
+            title = item.strip()
+            task_index = pos
+        else:
+            continue
+
+        if not title:
+            continue
+
+        indexed_items.append((task_index, pos, title))
+
+    indexed_items.sort(key=lambda entry: (entry[0], entry[1]))
+
+    return [
+        {
+            "task_index": task_index,
+            "task_title": title,
+            "customer_completed": False,
+            "partner_verified": False,
+        }
+        for task_index, _, title in indexed_items
+    ]
+
+
 @router.get("/{booking_id}/checklist")
 async def get_booking_checklist(
     booking_id: str,
@@ -648,6 +785,7 @@ async def get_booking_checklist(
         def fetch_checklist():
             client = get_supabase_client()
 
+            # 1. Return saved checklist items first if already present
             resp = (
                 client.table("booking_checklists")
                 .select("*")
@@ -655,8 +793,54 @@ async def get_booking_checklist(
                 .order("task_index", desc=False)
                 .execute()
             )
+            saved_items = resp.data or []
+            if saved_items:
+                return saved_items
 
-            return resp.data or []
+            # 2. Otherwise identify booking's main_category_id & service_type
+            booking_resp = (
+                client.table("bookings")
+                .select("id, services")
+                .eq("id", booking_id)
+                .maybe_single()
+                .execute()
+            )
+            booking_row = booking_resp.data if booking_resp else None
+            if not booking_row:
+                return []
+
+            services = [
+                s
+                for s in _parse_json_list(booking_row.get("services"))
+                if isinstance(s, dict)
+            ]
+            if not services:
+                return []
+
+            # Prioritize primary (non-addon) services before add-ons
+            ordered_services = sorted(
+                services,
+                key=lambda s: bool(s.get("is_addon")),
+            )
+
+            for svc in ordered_services:
+                main_category_id, service_type = _resolve_service_category_and_type(
+                    client,
+                    svc,
+                )
+                template = _find_checklist_template(
+                    client,
+                    main_category_id,
+                    service_type,
+                )
+                if template:
+                    template_items = _normalize_template_items(
+                        template.get("checklist_items")
+                    )
+                    if template_items:
+                        return template_items
+
+            return []
 
         items = await run_in_threadpool(fetch_checklist)
 
