@@ -19,6 +19,7 @@ from App.Dependencies.customer_auth import (
     get_current_customer,
     resolve_customer_target_id,
 )
+from App.Services.flash_help import validate_and_enrich_flash_help_booking
 from App.Services.notifications import send_booking_cancellation_whatsapp
 from Supabase.client import get_supabase_client
 
@@ -62,6 +63,8 @@ class CreateBookingRequest(BaseModel):
     promotional_banner_id: str | None = None
     terms_accepted: bool | None = True
     platform: str | None = None
+    flash_help_hub_id: str | None = None
+    booking_type: str | None = None
 
 
 class CancelBookingRequest(BaseModel):
@@ -132,19 +135,52 @@ async def create_booking(
             except Exception:
                 pass
 
+            fh_validation = validate_and_enrich_flash_help_booking(
+                client=client,
+                payload=payload,
+                target_user_id=target_id,
+            )
+            is_flash_help_booking = bool(fh_validation.get("is_flash_help"))
+            effective_wallet_deduction = (
+                fh_validation["trusted_wallet_deduction"]
+                if is_flash_help_booking
+                else (payload.wallet_deduction or 0)
+            )
+
             now_str = datetime.now(timezone.utc).isoformat()
+
+            effective_services = (
+                fh_validation["trusted_services"]
+                if is_flash_help_booking
+                else (payload.services or [])
+            )
+            effective_total = (
+                fh_validation["trusted_total"]
+                if is_flash_help_booking
+                else payload.total_amount
+            )
+            if is_flash_help_booking:
+                if str(payload.payment_status or "").strip().lower() == "pending":
+                    effective_paid = 0
+                    effective_remaining = effective_total
+                else:
+                    effective_paid = min(float(payload.paid_amount or 0), effective_total)
+                    effective_remaining = round(max(0.0, effective_total - effective_paid), 2)
+            else:
+                effective_paid = payload.paid_amount or 0
+                effective_remaining = payload.remaining_amount or 0
 
             booking_dict: dict[str, Any] = {
                 "user_id": target_id,
                 "customer_name": payload.customer_name,
                 "phone_number": payload.phone_number,
                 "full_address": payload.full_address,
-                "services": payload.services or [],
+                "services": effective_services,
                 "booking_date": payload.booking_date,
                 "booking_time": payload.booking_time,
-                "total_amount": payload.total_amount,
-                "paid_amount": payload.paid_amount or 0,
-                "remaining_amount": payload.remaining_amount or 0,
+                "total_amount": effective_total,
+                "paid_amount": effective_paid,
+                "remaining_amount": effective_remaining,
                 "payment_status": payload.payment_status,
                 "payment_method": payload.payment_method,
                 "payment_plan": payload.payment_plan,
@@ -182,12 +218,18 @@ async def create_booking(
                     payload.coupon_discount_percentage
                 )
 
-            if payload.coupon_discount_amount is not None:
+            if is_flash_help_booking and fh_validation.get("trusted_discount", 0) > 0:
+                booking_dict["coupon_discount_amount"] = (
+                    fh_validation["trusted_discount"]
+                )
+            elif payload.coupon_discount_amount is not None:
                 booking_dict["coupon_discount_amount"] = (
                     payload.coupon_discount_amount
                 )
 
-            if payload.hub_name:
+            if is_flash_help_booking:
+                booking_dict["hub_name"] = fh_validation["hub"]["building_name"]
+            elif payload.hub_name:
                 booking_dict["hub_name"] = payload.hub_name
 
             if payload.latitude is not None:
@@ -204,12 +246,32 @@ async def create_booking(
             if payload.platform:
                 booking_dict["platform"] = payload.platform
 
-            # Insert booking
-            resp = (
-                client.table("bookings")
-                .insert(booking_dict)
-                .execute()
-            )
+            # Insert booking (attempt optional Flash Help columns if migrated; fall back cleanly if not yet present)
+            insert_payload = dict(booking_dict)
+            if is_flash_help_booking:
+                insert_payload["flash_help_hub_id"] = fh_validation["hub"]["id"]
+                insert_payload["booking_type"] = "FLASH_HELP"
+
+            try:
+                resp = (
+                    client.table("bookings")
+                    .insert(insert_payload)
+                    .execute()
+                )
+            except Exception as insert_err:
+                err_str = str(insert_err)
+                if is_flash_help_booking and (
+                    "PGRST204" in err_str
+                    or "flash_help_hub_id" in err_str
+                    or "booking_type" in err_str
+                ):
+                    resp = (
+                        client.table("bookings")
+                        .insert(booking_dict)
+                        .execute()
+                    )
+                else:
+                    raise
 
             created = (
                 resp.data[0]
@@ -221,8 +283,8 @@ async def create_booking(
 
             # Handle wallet deduction
             if (
-                payload.wallet_deduction
-                and payload.wallet_deduction > 0
+                effective_wallet_deduction
+                and effective_wallet_deduction > 0
                 and booking_uuid
             ):
                 try:
@@ -240,7 +302,7 @@ async def create_booking(
 
                     new_bal = max(
                         0.0,
-                        current_bal - payload.wallet_deduction,
+                        current_bal - effective_wallet_deduction,
                     )
 
                     (
@@ -255,7 +317,7 @@ async def create_booking(
                         .insert({
                             "user_id": target_id,
                             "amount": -abs(
-                                payload.wallet_deduction
+                                effective_wallet_deduction
                             ),
                             "transaction_type": "booking_payment",
                             "description": (
@@ -308,7 +370,7 @@ async def create_booking(
             f"📦 [BOOKING CREATED] Booking: #{booking_uuid} | "
             f"Customer: {payload.customer_name} "
             f"({payload.phone_number}) | "
-            f"Total: ₹{payload.total_amount} | "
+            f"Total: ₹{booking.get('total_amount', payload.total_amount)} | "
             f"Plan: {payload.payment_plan or 'FULL'}"
         )
 
@@ -316,6 +378,9 @@ async def create_booking(
             "success": True,
             "data": booking,
         }
+
+    except HTTPException:
+        raise
 
     except Exception as e:
         logger.error(
@@ -388,6 +453,9 @@ async def get_booking_details(
             "data": b_data,
             "staff": s_info,
         }
+
+    except HTTPException:
+        raise
 
     except Exception as e:
         raise HTTPException(
@@ -849,6 +917,9 @@ async def get_booking_checklist(
             "data": items,
         }
 
+    except HTTPException:
+        raise
+
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -929,6 +1000,9 @@ async def submit_booking_checklist(
             "message": "Checklist submitted successfully",
         }
 
+    except HTTPException:
+        raise
+
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -970,6 +1044,9 @@ async def get_booking_review(
             "success": True,
             "data": rev,
         }
+
+    except HTTPException:
+        raise
 
     except Exception as e:
         raise HTTPException(
@@ -1068,6 +1145,9 @@ async def submit_booking_review(
             "message": "Review submitted successfully",
         }
 
+    except HTTPException:
+        raise
+
     except Exception as e:
         logger.error(
             f"❌ [REVIEW ERROR] "
@@ -1151,6 +1231,9 @@ async def update_booking_payment_status(
             "data": result,
             "message": "Payment status updated",
         }
+
+    except HTTPException:
+        raise
 
     except Exception as e:
         logger.error(

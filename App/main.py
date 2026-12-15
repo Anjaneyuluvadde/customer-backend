@@ -36,6 +36,7 @@ from App.Routers.auth import router as auth_router
 
 # Customer App Version Management
 from App.Routers.app_version import router as app_version_router
+from App.Routers.flash_help import router as flash_help_router
 
 
 app = FastAPI(
@@ -91,3 +92,4 @@ app.include_router(auth_router)
 
 # Customer App Version Management
 app.include_router(app_version_router)
+app.include_router(flash_help_router)
